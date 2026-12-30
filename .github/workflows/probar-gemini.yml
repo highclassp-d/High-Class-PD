@@ -1,0 +1,62 @@
+name: Comprobar acceso a Gemini
+"on":
+  push:
+    branches: [main]
+    paths: ['.github/workflows/probar-gemini.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    name: Consultar el catálogo de modelos
+    # Run automatically only on initial setup. Further checks are owner-initiated.
+    if: >-
+      github.repository == 'highclassp-d/High-Class-PD' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && github.run_number == 1 && github.run_attempt == 1) ||
+       (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verificar la respuesta de Google
+        shell: bash
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 -I - <<'PY'
+          import http.client
+          import json
+          import os
+          import sys
+
+          def check():
+              key = os.environ.get("GEMINI_API_KEY", "").strip()
+              if not key:
+                  return False, "No se encontró el secreto en GitHub."
+              if not all(33 <= ord(c) <= 126 for c in key):
+                  return False, "Revisa el formato del secreto en GitHub."
+              # A single HTTPS GET. Never follow redirects or log the raw response.
+              conn = http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=15)
+              try:
+                  conn.request("GET", "/v1beta/models?pageSize=1", headers={"x-goog-api-key": key})
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      return False, f"Google respondió con HTTP {response.status}."
+                  data = json.loads(response.read(262144))
+                  models = data.get("models", []) if isinstance(data, dict) else []
+                  if not (isinstance(models, list) and models and isinstance(models[0], dict)
+                          and str(models[0].get("name", "")).startswith("models/")):
+                      return False, "Google no devolvió una lista de modelos reconocible."
+                  return True, "Gemini permitió consultar el catálogo de modelos."
+              except Exception:
+                  return False, "No se pudo confirmar la respuesta de Google."
+              finally:
+                  conn.close()
+
+          ok, message = check()
+          print(("" if ok else "::error::") + message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print(message, file=out)
+          sys.exit(0 if ok else 1)
+          PY
