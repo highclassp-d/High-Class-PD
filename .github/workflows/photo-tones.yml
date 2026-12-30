@@ -1,0 +1,82 @@
+name: Photo Studio tone recommendations
+"on":
+  push:
+    branches: [main]
+    paths: ['.github/workflows/photo-tones.yml']
+
+permissions: {}
+
+jobs:
+  suggest:
+    name: Review two anonymous luminance summaries
+    if: >-
+      github.repository == 'highclassp-d/High-Class-PD' &&
+      github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Get one set of tone settings from Gemini
+        shell: bash
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 -I - <<'PY'
+          import http.client
+          import json
+          import math
+          import os
+          import sys
+
+          # Only aggregate statistics. No checkout, photos, metadata, or external inputs.
+          samples = {"before":{"percentiles":[1,3,12,79,139,161,250],"mean":79.5,"sd":60.5,"bright_pct":1.02,"dark_pct":13.59},"after":{"percentiles":[39,61,108,143,167,192,220],"mean":136.4,"sd":41.3,"bright_pct":0.35,"dark_pct":0.13}}
+          limits = {"shadow": (0, 20), "midtone": (0, 24), "light": (-6, 10), "clarity": (0, 18)}
+          prompt = (
+              "Act as an architectural photo colorist. Evaluate these two anonymous interior "
+              "photo crops for a truthful before and after comparison. The first shows exposed "
+              "framing with dark voids. The second shows a smooth painted ceiling. Both have "
+              "lit fixtures. Preserve deep blacks, the natural contrast between shots, surface "
+              "texture and highlight detail. Lift dim midtones for a clear mobile ad. "
+              "Luminance is encoded sRGB grayscale 0 to 255. Percentiles are 1,5,25,50,75,95,99. "
+              "sd is standard deviation. bright_pct >= 250, dark_pct <= 5. "
+              "Recommend separate monotone curve adjustments. shadow, midtone and light are "
+              "ADDITIVE luminance offsets at inputs 32,128,208 respectively with endpoints fixed "
+              "at black and white. clarity is a local contrast boost in percent. Return one JSON "
+              "object with keys before and after. Each value must be an object containing all "
+              "four numeric settings within these inclusive ranges: " + json.dumps(limits) +
+              ". Return only numbers for settings. Measurements: " + json.dumps(samples)
+          )
+          payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                     "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 600}}
+          key = os.environ.get("GEMINI_API_KEY", "").strip()
+          if not key or not all(33 <= ord(c) <= 126 for c in key):
+              sys.exit("Missing or malformed secret.")
+          conn = http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=45)
+          try:
+              conn.request("POST", "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+                           body=json.dumps(payload).encode("utf-8"),
+                           headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+              response = conn.getresponse()
+              if response.status != 200:
+                  sys.exit(f"Gemini HTTP status {response.status}.")
+              data = json.loads(response.read(262144))
+              parts = data["candidates"][0]["content"]["parts"]
+              result = json.loads("".join(p["text"] for p in parts if "text" in p and not p.get("thought")))
+              safe = {}
+              for side in samples:
+                  safe[side] = {}
+                  for name, (lo, hi) in limits.items():
+                      value = float(result[side][name])
+                      if not math.isfinite(value):
+                          raise ValueError
+                      safe[side][name] = round(max(lo, min(hi, value)), 1)
+          except Exception:
+              sys.exit("Could not obtain valid tone settings. No automatic retry.")
+          finally:
+              conn.close()
+          # Log only whitelisted, bounded numbers. No model text or headers.
+          print("Tone settings", json.dumps(safe))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+              print("## Luminance recommendations", file=report)
+              for side in safe:
+                  print("- " + side.title() + " — " + ", ".join(f"{k} {v:g}" for k,v in safe[side].items()), file=report)
+          PY
